@@ -15,14 +15,19 @@
 #define LIBRARY_PATH "/system/lib:/system/system_ext/lib"
 #endif
 
-/* A second copy of these in the process would be fatal, so they are imported
- * from the namespace we are running in rather than loaded again. */
-#define IMPORTED_LIBRARIES "libc.so:libm.so:libdl.so:liblog.so"
+/* Core bionic libraries that must be imported so the new namespace never
+ * loads a second libc.  ld-android.so and libdl_android.so are linked
+ * separately below so that a failure on those (which are private to the
+ * linker) does not tear down the whole namespace. */
+#define CORE_IMPORTED_LIBRARIES "libc.so:libm.so:libdl.so:liblog.so"
+
+/* Names that the Android 10 linker may or may not expose to a user-space
+ * namespace.  Linked individually, best-effort. */
+#define LINKER_IMPORTED_LIBRARIES "ld-android.so"
+#define DL_ANDROID_LIBRARY        "libdl_android.so"
 
 /* As defined in bionic's <android/dlext_namespaces.h>, which the NDK does not
- * ship. Only the regular type is used here: unlike an isolated namespace it
- * does not restrict loading to its search paths, which keeps us out of trouble
- * on devices that keep platform libraries in less common places. */
+ * ship. */
 enum {
     ANDROID_NAMESPACE_TYPE_REGULAR = 0,
     ANDROID_NAMESPACE_TYPE_ISOLATED = 1,
@@ -36,10 +41,6 @@ static const char *const linker_configs[] = {
     "/system/etc/ld.config.txt",
 };
 
-/* The namespace API lives in the linker and is not part of the NDK, so it has
- * to be looked up at runtime. The __loader_ entry points take the caller
- * address that the libdl wrappers (gone since Android 11) passed on
- * implicitly. */
 static struct android_namespace_t *(*create_namespace)(
         const char *name, const char *ld_library_path, const char *default_library_path,
         uint64_t type, const char *permitted_when_isolated_path,
@@ -52,12 +53,7 @@ static bool (*link_all_libs)(struct android_namespace_t *from, struct android_na
 
 static struct android_namespace_t *(*get_exported_namespace)(const char *name);
 
-/* Links every platform namespace the linker exposes to this process. The names
- * are read off the device rather than hardcoded, and the linker itself then
- * drops the ones that were not created for this process, so there is no need
- * to work out which section of the configuration applies to us. This is how a
- * library such as libandroidicu.so is reached at all: it lives in an APEX and
- * no search path leads to it. */
+/* Links every platform namespace the linker exposes to this process. */
 static void link_platform_namespaces(struct android_namespace_t *ns) {
     struct android_namespace_t *seen[64];
     unsigned n_seen = 0, i;
@@ -70,8 +66,7 @@ static void link_platform_namespaces(struct android_namespace_t *ns) {
     if (!f)
         return;
 
-    /* Whatever it is called, never link the namespace we came from: it is the
-     * one holding the Termux libraries this whole exercise is about. */
+    /* Never link the namespace we came from. */
     if ((seen[0] = get_exported_namespace("default")))
         n_seen = 1;
 
@@ -81,8 +76,6 @@ static void link_platform_namespaces(struct android_namespace_t *ns) {
         const char *end;
         size_t length;
 
-        /* There is one such line per namespace, and being visible is what
-         * allows android_get_exported_namespace() to hand it out at all. */
         if (strncmp(line, "namespace.", 10) != 0)
             continue;
         if (!(end = strchr(line + 10, '.')))
@@ -115,7 +108,7 @@ static void link_platform_namespaces(struct android_namespace_t *ns) {
 
 /* Returns the namespace the platform libraries are loaded into, or NULL if the
  * linker does not let us have one. Created on first use and shared from then
- * on, so that a process gets a single one no matter how many wrappers ask. */
+ * on. */
 static struct android_namespace_t *platform_namespace(void) {
     static struct android_namespace_t *ns;
     static bool created;
@@ -139,21 +132,46 @@ static struct android_namespace_t *platform_namespace(void) {
      * unloaded, so the handle is of no further use. */
     dlclose(linker);
 
-    if (!create_namespace || !link_namespaces || !link_all_libs || !get_exported_namespace)
+    if (!create_namespace || !link_namespaces || !link_all_libs || !get_exported_namespace) {
+        fprintf(stderr, "[platform-ns] one or more __loader_* symbols missing\n");
         return NULL;
+    }
 
     ns = create_namespace("termux-platform", LIBRARY_PATH, LIBRARY_PATH,
                           ANDROID_NAMESPACE_TYPE_REGULAR, NULL, NULL,
                           (const void *) &platform_namespace);
-    if (!ns)
+    if (!ns) {
+        fprintf(stderr, "[platform-ns] create_namespace failed\n");
         return NULL;
+    }
 
-    /* A NULL target namespace means the default one, i.e. ours. Without the
-     * bionic core imported the namespace would load a second libc. */
-    if (!link_namespaces(ns, NULL, IMPORTED_LIBRARIES)) {
+    /* Core bionic import is mandatory: without it a second libc would be
+     * loaded into the new namespace.  A NULL target means the default
+     * namespace, i.e. ours. */
+    if (!link_namespaces(ns, NULL, CORE_IMPORTED_LIBRARIES)) {
+        fprintf(stderr, "[platform-ns] link_namespaces(core) failed\n");
         ns = NULL;
         return NULL;
     }
+
+    /* Make sure libdl_android.so is present in the default namespace before
+     * we ask the linker to fall back to it from our namespace. */
+    void *dl_android = dlopen(DL_ANDROID_LIBRARY, RTLD_NOW | RTLD_GLOBAL);
+
+    /* Best-effort imports.  Neither is required for the namespace to stay
+     * valid; if the Android 10 linker refuses them, we simply end up with a
+     * namespace that cannot route android_load_sphal_library() calls through
+     * the in-memory linker, and callers should fall back to plain dlopen for
+     * EGL/GPU-related libraries. */
+    bool linked_ld          = link_namespaces(ns, NULL, LINKER_IMPORTED_LIBRARIES);
+    bool linked_dl_android  = dl_android && link_namespaces(ns, NULL, DL_ANDROID_LIBRARY);
+
+    fprintf(stderr,
+            "[platform-ns] ns=%p dl_android=%p linked_ld=%d linked_dl_android=%d\n",
+            (void *) ns, dl_android, linked_ld, linked_dl_android);
+
+    /* Do not dlclose(dl_android): RTLD_GLOBAL keeps it alive in the default
+     * namespace so the linker can find it on future fallbacks. */
 
     link_platform_namespaces(ns);
 
@@ -165,7 +183,10 @@ void *platform_dlopen(const char *path, int flags) {
     void *handle = NULL;
 
     if (ns) {
-        android_dlextinfo info = { .flags = ANDROID_DLEXT_USE_NAMESPACE, .library_namespace = ns };
+        android_dlextinfo info = {
+            .flags = ANDROID_DLEXT_USE_NAMESPACE,
+            .library_namespace = ns,
+        };
 
         handle = android_dlopen_ext(path, flags, &info);
     }
