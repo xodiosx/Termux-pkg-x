@@ -2,9 +2,9 @@ TERMUX_PKG_HOMEPAGE=https://github.com/go-acme/lego
 TERMUX_PKG_DESCRIPTION="Let's Encrypt/ACME client and library written in Go"
 TERMUX_PKG_LICENSE="MIT"
 TERMUX_PKG_MAINTAINER="Izumi Sena Sora <info@unordinary.eu.org>"
-TERMUX_PKG_VERSION="5.10.0"
+TERMUX_PKG_VERSION="5.10.2"
 TERMUX_PKG_SRCURL="https://github.com/go-acme/lego/archive/refs/tags/v${TERMUX_PKG_VERSION}.tar.gz"
-TERMUX_PKG_SHA256=550d6879dfd7da01605c2cd763df1c8221466513e1e3c0fcd07a1afdac6205b7
+TERMUX_PKG_SHA256=04805cde4c0f15c4da48786f0e508e4e1460d0f0f4d49f2ed4376e77b8febc8c
 TERMUX_PKG_BUILD_IN_SRC=true
 TERMUX_PKG_AUTO_UPDATE=true
 
